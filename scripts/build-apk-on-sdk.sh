@@ -38,6 +38,9 @@ LUCI_ROOT="$BUILD_ROOT/luci-root"
 I18N_ROOT="$BUILD_ROOT/i18n-root"
 SCRIPT_ROOT="$BUILD_ROOT/scripts"
 
+# Normalize generated package files inside the private staging directory.
+caller_umask="$(umask)"
+umask 022
 install -d \
 	"$CORE_ROOT/etc/config" \
 	"$CORE_ROOT/etc/init.d" \
@@ -220,6 +223,7 @@ export pkgname="luci-i18n-mwan3-nat6-en"
 default_prerm
 EOF
 
+umask "$caller_umask"
 SOURCE_DATE_EPOCH=0 "$APK" mkpkg \
 	--info 'name:mwan3-nat6' \
 	--info "version:$VERSION-r1" \

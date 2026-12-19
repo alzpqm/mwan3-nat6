@@ -13,17 +13,20 @@ proxy 或提供單一連線頻寬綁定。獨立更新監看與路由器本機�
 
 ## 安裝
 
+自 0.0.52 起 GitHub 只提供原始碼。請先依專案 README 的「建置與測試」
+自行產生套件，再將需要的檔案複製到路由器並確認系統信任建置公鑰。
+
 在使用 apk 的 OpenWrt 25.12 以上版本，安裝核心與 LuCI：
 
 ```sh
-apk --no-network add mwan3-nat6-0.0.49-r1.apk
-apk --no-network add luci-app-mwan3-nat6-0.0.49-r1.apk
+apk --no-network add mwan3-nat6-0.0.52-r1.apk
+apk --no-network add luci-app-mwan3-nat6-0.0.52-r1.apk
 ```
 
 LuCI 預設使用正體中文。如需英文，再安裝同版本的獨立語言包：
 
 ```sh
-apk --no-network add luci-i18n-mwan3-nat6-en-0.0.49-r1.apk
+apk --no-network add luci-i18n-mwan3-nat6-en-0.0.52-r1.apk
 ```
 
 英文包只會加入可選語言，不會自動切換目前 LuCI 語言。舊版 opkg 系統
@@ -210,6 +213,12 @@ nft -f /root/mwan3-nat6-backup-TIMESTAMP/mwan3_nat6.nft
 fw4 script include 或未審查的 hotplug hook。
 
 ## 疑難排解
+
+本套件優先使用 `/usr/libexec/ip-full` 讀寫 IPv6 策略規則。若該路徑不存在，
+則檢查 `ip -V` 是否回報 iproute2。BusyBox 的 `ip rule show` 可能省略
+`oif` 和 `proto`，請用 `/usr/libexec/ip-full -6 rule show` 核對。
+遇到 `ip-full-required` 請確認已安裝 ip-full。遇到 `policy-read-failed`
+請檢查 IPv6 規則和路由表能否讀取。無須改動系統的 `ip` 連結。
 
 ```sh
 logread -e nft-nat6

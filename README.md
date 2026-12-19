@@ -4,8 +4,11 @@
 mwan3 負責為每條連線選擇送出介面，本套件則把來源位址轉換成該介面
 可路由的委派前綴，兩者各自處理不同工作。
 
-0.0.49 支援 2 至 32 條 IPv6 WAN，並提供 LuCI 設定頁、netifd／mwan3
+0.0.52 支援 2 至 32 條 IPv6 WAN，並提供 LuCI 設定頁、netifd／mwan3
 追蹤狀態、流量計數、受保護的手動套用，以及選用的自動更新監看。
+
+**自 0.0.52 起只發布原始碼。** 下載版本標籤對應的原始碼後，請依
+[建置與測試](#建置與測試) 產生本機安裝包。歷史版本的預編譯套件不含本版修正。
 
 ## 語言
 
@@ -13,7 +16,7 @@ mwan3 負責為每條連線選擇送出介面，本套件則把來源位址轉�
 英文介面，請另外安裝同版本的選用套件：
 
 ```sh
-apk --no-network add luci-i18n-mwan3-nat6-en-0.0.49-r1.apk
+apk --no-network add luci-i18n-mwan3-nat6-en-0.0.52-r1.apk
 ```
 
 英文包只會把 English 加入 LuCI 的語言選單，不會擅自變更目前使用的
@@ -182,7 +185,14 @@ node tests/serve-luci-layout.js
 參數比較修正前後。此測試下載官方 Bootstrap CSS 並使用模擬狀態資料，
 不能取代登入實際路由器後的驗收。
 
-使用 OpenWrt 25.12 以上版本的 SDK 建置核心、LuCI 與英文語言包三個 APK：
+在 Linux 上解壓與目標系統相符的 OpenWrt 25.12 或更新版本 SDK。
+以下指令從專案根目錄執行。先確認 SDK 已備妥 `staging_dir/host/bin/apk`、
+`staging_dir/hostpkg/bin/po2lmo` 及 SDK 根目錄下配對的 `private-key.pem`
+與 `public-key.pem`。若缺少 po2lmo，請先在 SDK 建置 luci-base 的主機工具。
+請妥善保管自己的私鑰，僅將公鑰提供給需要驗證簽章的裝置。
+
+把下列兩個範例路徑替換成 SDK 目錄及新的空白輸出目錄，建置核心、
+LuCI 與英文語言包。
 
 ```sh
 SDK_DIR=/path/to/openwrt-sdk scripts/build-apk-on-sdk.sh /path/to/output

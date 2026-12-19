@@ -43,6 +43,25 @@ MMX_DEFAULT='0x3f00'
 POLICY_PRIORITY=1500
 POLICY_PROTOCOL=242
 
+# OpenWrt may have ip-full installed while /sbin/ip points at BusyBox.
+# BusyBox omits oif/protocol in rule dumps, so an empty match is unsafe.
+select_policy_ip() {
+	IP_BIN="${NAT6_IP_FULL:-/usr/libexec/ip-full}"
+	if [ ! -x "$IP_BIN" ]; then
+		IP_BIN="$(command -v ip)" || return 1
+	fi
+	ip_version="$("$IP_BIN" -V 2>/dev/null)" || return 1
+	case "$ip_version" in
+	*"iproute2-"*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+read_policy_rules() {
+	policy_rules="$("$IP_BIN" -6 rule show 2>/dev/null)" &&
+		[ -n "$policy_rules" ]
+}
+
 cleanup() {
 	if [ "$POLICY_TRANSACTION" = true ] && [ -n "$OLD_POLICY_FILE" ] &&
 		[ -r "$OLD_POLICY_FILE" ]; then
@@ -177,11 +196,11 @@ prepare_policy_file() {
 resolve_policy_tables() {
 	prepare_policy_file || return 1
 	[ "$PIN_LOCAL_ICMP" = true ] || return 0
-	command -v ip >/dev/null 2>&1 || {
-		set_config_error 'required-command-missing' 'ip is required for local device routing'
+	read_policy_rules || {
+		set_config_error 'policy-read-failed' 'cannot read IPv6 policy rules'
 		return 1
 	}
-	rule_tables="$(ip -6 rule show 2>/dev/null | awk '
+	rule_tables="$(printf '%s\n' "$policy_rules" | awk '
 		/fwmark/ {
 			for (i = 1; i <= NF; i++)
 				if ($i == "lookup" && $(i + 1) ~ /^[0-9]+$/)
@@ -198,9 +217,13 @@ resolve_policy_tables() {
 		matches=''
 		for policy_table in $rule_tables; do
 			is_uint "$policy_table" || continue
-			default_routes="$(ip -6 route show table "$policy_table" default 2>/dev/null)"
+			default_routes="$("$IP_BIN" -6 route show table "$policy_table" default 2>/dev/null)" || {
+				set_config_error 'policy-read-failed' 'cannot read IPv6 policy routes'
+				return 1
+			}
 			if printf '%s\n' "$default_routes" |
-				grep -Eq "(^|[[:space:]])dev[[:space:]]+$device([[:space:]]|$)"; then
+				awk -v dev="$device" '{ for (i=1; i<NF; i++) if ($i=="dev" && $(i+1)==dev) found=1 }
+					END { exit !found }'; then
 				case " $matches " in
 				*" $policy_table "*) ;;
 				*) matches="$matches $policy_table" ;;
@@ -220,10 +243,8 @@ resolve_policy_tables() {
 	done <"$WAN_FILE"
 }
 
-snapshot_managed_policy_rules() {
-	OLD_POLICY_FILE="$(mktemp "${TMPDIR:-/tmp}/mwan3-nat6-old-policy.XXXXXX")" ||
-		fail 'cannot create old policy state file'
-	ip -6 rule show 2>/dev/null | awk -v priority="$POLICY_PRIORITY" -v protocol="$POLICY_PROTOCOL" '
+policy_tuples_from_dump() {
+	printf '%s\n' "$policy_rules" | awk -v priority="$POLICY_PRIORITY" -v protocol="$POLICY_PROTOCOL" '
 		$1 == priority ":" {
 			device = table = tagged = ""
 			for (i = 1; i <= NF; i++) {
@@ -233,14 +254,21 @@ snapshot_managed_policy_rules() {
 			}
 			if (tagged == "yes" && device ~ /^[A-Za-z0-9_.:@+-]+$/ && table ~ /^[0-9]+$/)
 				print device "|" table
-		}' >"$OLD_POLICY_FILE" || fail 'cannot inspect managed IPv6 policy rules'
+		}'
+}
+
+snapshot_managed_policy_rules() {
+	OLD_POLICY_FILE="$(mktemp "${TMPDIR:-/tmp}/mwan3-nat6-old-policy.XXXXXX")" ||
+		fail 'cannot create old policy state file'
+	read_policy_rules && policy_tuples_from_dump >"$OLD_POLICY_FILE" ||
+		fail 'cannot inspect managed IPv6 policy rules'
 }
 
 remove_policy_entries() {
 	file="$1"
 	while IFS='|' read -r device policy_table; do
 		[ -n "$device" ] || continue
-		ip -6 rule del pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
+		"$IP_BIN" -6 rule del pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
 			protocol "$POLICY_PROTOCOL" >/dev/null 2>&1 || return 1
 	done <"$file"
 }
@@ -249,7 +277,8 @@ add_policy_entries() {
 	file="$1"
 	while IFS='|' read -r logical device policy_table; do
 		[ -n "$device" ] || continue
-		if ip -6 rule show | awk -v priority="$POLICY_PRIORITY" -v wanted="$device" '
+		read_policy_rules || return 1
+		if printf '%s\n' "$policy_rules" | awk -v priority="$POLICY_PRIORITY" -v wanted="$device" '
 			$1 == priority ":" {
 				for (i = 1; i <= NF; i++)
 					if ($i == "oif" && $(i + 1) == wanted) found = 1
@@ -258,7 +287,7 @@ add_policy_entries() {
 		'; then
 			return 1
 		fi
-		ip -6 rule add pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
+		"$IP_BIN" -6 rule add pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
 			protocol "$POLICY_PROTOCOL" >/dev/null 2>&1 || return 1
 	done <"$file"
 }
@@ -266,34 +295,51 @@ add_policy_entries() {
 restore_policy_entries() {
 	current="$(mktemp "${TMPDIR:-/tmp}/mwan3-nat6-current-policy.XXXXXX")" || return 1
 	restore_rc=0
-	ip -6 rule show | awk -v priority="$POLICY_PRIORITY" -v protocol="$POLICY_PROTOCOL" '
-		$1 == priority ":" {
-			device = table = tagged = ""
-			for (i = 1; i <= NF; i++) {
-				if ($i == "oif") device = $(i + 1)
-				if ($i == "lookup") table = $(i + 1)
-				if (($i == "proto" || $i == "protocol") && $(i + 1) == protocol) tagged = "yes"
-			}
-			if (tagged == "yes" && device ~ /^[A-Za-z0-9_.:@+-]+$/ && table ~ /^[0-9]+$/)
-				print device "|" table
-		}' >"$current"
+	if ! read_policy_rules || ! policy_tuples_from_dump >"$current"; then
+		rm -f "$current"
+		return 1
+	fi
 	while IFS='|' read -r device policy_table; do
 		[ -n "$device" ] || continue
-		ip -6 rule del pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
+		"$IP_BIN" -6 rule del pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
 			protocol "$POLICY_PROTOCOL" >/dev/null 2>&1 || restore_rc=1
 	done <"$current"
 	while IFS='|' read -r device policy_table; do
 		[ -n "$device" ] || continue
-		ip -6 rule add pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
+		"$IP_BIN" -6 rule add pref "$POLICY_PRIORITY" oif "$device" lookup "$policy_table" \
 			protocol "$POLICY_PROTOCOL" >/dev/null 2>&1 || restore_rc=1
 	done <"$OLD_POLICY_FILE"
+	if ! read_policy_rules || ! policy_tuples_from_dump >"$current" ||
+		! same_policy_entries "$OLD_POLICY_FILE" "$current"; then
+		restore_rc=1
+	fi
 	rm -f "$current"
-	ip -6 route flush cache >/dev/null 2>&1 || :
+	"$IP_BIN" -6 route flush cache >/dev/null 2>&1 || :
 	return "$restore_rc"
+}
+
+same_policy_entries() {
+	left="$(LC_ALL=C sort "$1")" && right="$(LC_ALL=C sort "$2")" && [ "$left" = "$right" ]
 }
 
 reconcile_policy_rules() {
 	snapshot_managed_policy_rules
+	# Address/PD-only renewals must not churn correct device rules.
+	expected="$(cut -d '|' -f 2,3 "$POLICY_FILE")" || return 1
+	expected="$(printf '%s\n' "$expected" | LC_ALL=C sort)" || return 1
+	existing="$(LC_ALL=C sort "$OLD_POLICY_FILE")" || return 1
+	# Even an exact managed set must not hide a conflicting foreign oif rule.
+	if ! printf '%s\n' "$policy_rules" | awk -v priority="$POLICY_PRIORITY" '
+		FILENAME != "-" { split($0, a, /[|]/); wanted[a[2]]=1; next }
+		$1 == priority ":" {
+			for (i=1; i<NF; i++)
+				if ($i=="oif" && ($(i+1) in wanted) && ++seen[$(i+1)] > 1) exit 1
+		}' "$POLICY_FILE" -; then
+		return 1
+	fi
+	if [ "$expected" = "$existing" ]; then
+		return 0
+	fi
 	POLICY_TRANSACTION=true
 	remove_policy_entries "$OLD_POLICY_FILE" || {
 		restore_policy_entries && POLICY_TRANSACTION=false
@@ -303,17 +349,22 @@ reconcile_policy_rules() {
 		restore_policy_entries && POLICY_TRANSACTION=false
 		return 1
 	}
-	ip -6 route flush cache >/dev/null 2>&1 || :
+	if ! read_policy_rules || ! installed="$(policy_tuples_from_dump)" ||
+		! installed="$(printf '%s\n' "$installed" | LC_ALL=C sort)" ||
+		[ "$installed" != "$expected" ]; then
+		restore_policy_entries && POLICY_TRANSACTION=false
+		return 1
+	fi
+	"$IP_BIN" -6 route flush cache >/dev/null 2>&1 || :
 }
 
 cleanup_policy_rules() {
-	command -v ip >/dev/null 2>&1 || fail 'ip is not installed'
 	command -v lock >/dev/null 2>&1 || fail 'lock is not installed'
 	lock -n "$LOCK_FILE" || fail 'another NAT6 apply is in progress'
 	LOCK_HELD=true
 	snapshot_managed_policy_rules
 	remove_policy_entries "$OLD_POLICY_FILE" || fail 'could not remove local device IPv6 policy rules'
-	ip -6 route flush cache >/dev/null 2>&1 || :
+	"$IP_BIN" -6 route flush cache >/dev/null 2>&1 || :
 }
 
 load_configuration() {
@@ -637,7 +688,7 @@ apply_rules() {
 	nft -c -f "$RULE_FILE" || fail 'generated nft rules failed validation'
 	reconcile_policy_rules || fail 'could not reconcile local device IPv6 policy rules'
 	if ! nft -f "$RULE_FILE"; then
-		if restore_policy_entries; then
+		if [ "$POLICY_TRANSACTION" = false ] || restore_policy_entries; then
 			POLICY_TRANSACTION=false
 			fail 'could not replace nft rules'
 		fi
@@ -668,8 +719,7 @@ emit_status() {
 	if ! command -v uci >/dev/null 2>&1 ||
 		! command -v ifstatus >/dev/null 2>&1 ||
 		! command -v jsonfilter >/dev/null 2>&1 ||
-		! command -v nft >/dev/null 2>&1 ||
-		! command -v ip >/dev/null 2>&1; then
+		! command -v nft >/dev/null 2>&1; then
 		emit_status_error 'required-command-missing'
 		return 0
 	fi
@@ -810,20 +860,10 @@ emit_status() {
 		local_profile='unexpected'
 	fi
 
-	policy_rules="$(ip -6 rule show 2>/dev/null)"
-	policy_tuples="$(printf '%s\n' "$policy_rules" | awk \
-		-v priority="$POLICY_PRIORITY" -v protocol="$POLICY_PROTOCOL" '
-		$1 == priority ":" {
-			device = table = tagged = ""
-			for (i = 1; i <= NF; i++) {
-				if ($i == "oif") device = $(i + 1)
-				if ($i == "lookup") table = $(i + 1)
-				if (($i == "proto" || $i == "protocol") && $(i + 1) == protocol) tagged = "yes"
-			}
-			if (tagged == "yes" && device ~ /^[A-Za-z0-9_.:@+-]+$/ && table ~ /^[0-9]+$/)
-				print device "|" table
-		}
-		')"
+	if ! read_policy_rules || ! policy_tuples="$(policy_tuples_from_dump)"; then
+		emit_status_error 'policy-read-failed'
+		return 0
+	fi
 	policy_rule_count="$(printf '%s\n' "$policy_tuples" |
 		awk 'NF { count++ } END { print count + 0 }')"
 	policy_expected_rule_count=0
@@ -978,13 +1018,20 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+if ! select_policy_ip; then
+	case "${1:-apply}" in
+	status) emit_status_error 'ip-full-required'; exit 0 ;;
+	fingerprint) exit 1 ;;
+	*) fail 'ip-full (iproute2) is required for IPv6 policy rules' ;;
+	esac
+fi
+
 case "${1:-apply}" in
 apply)
 	command -v uci >/dev/null 2>&1 || fail 'uci is not installed'
 	command -v nft >/dev/null 2>&1 || fail 'nft is not installed'
 	command -v ifstatus >/dev/null 2>&1 || fail 'ifstatus is not installed'
 	command -v jsonfilter >/dev/null 2>&1 || fail 'jsonfilter is not installed'
-	command -v ip >/dev/null 2>&1 || fail 'ip is not installed'
 	apply_rules
 	;;
 status)

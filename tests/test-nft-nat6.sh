@@ -324,10 +324,16 @@ EOF
 
 	cat >"$CASE_DIR/bin/ip" <<'EOF'
 #!/bin/sh
+if [ "$1" = -V ]; then
+	printf '%s\n' 'ip utility, iproute2-6.18.0'
+	exit 0
+fi
 [ "$1" = '-6' ] || exit 1
 shift
 case "$1:$2" in
 rule:show)
+	[ "${MOCK_RULE_DUMP_FAIL:-0}" != 1 ] || exit 1
+	[ "${MOCK_RULE_DUMP_EMPTY:-0}" != 1 ] || exit 0
 	count="${MOCK_WAN_COUNT:-3}"
 	i=1
 	while [ "$i" -le "$count" ]; do
@@ -358,6 +364,7 @@ rule:add)
 		shift
 	done
 	[ "${MOCK_IP_ADD_FAIL:-0}" != 1 ] || exit 1
+	[ "${MOCK_IP_ADD_NOOP:-0}" != 1 ] || exit 0
 	printf '%s: from all oif %s lookup %s proto %s\n' "$priority" "$device" "$table" "$protocol" >>"$MOCK_STATE/policy.rules"
 	;;
 rule:del)
@@ -411,6 +418,8 @@ EOF
 	chmod 0755 "$CASE_DIR/bin/uci" "$CASE_DIR/bin/ifstatus" \
 		"$CASE_DIR/bin/jsonfilter" "$CASE_DIR/bin/nft" "$CASE_DIR/bin/logger" \
 		"$CASE_DIR/bin/lock" "$CASE_DIR/bin/ip"
+	# Never use the host's routing tools even when testing on OpenWrt.
+	export NAT6_IP_FULL="$CASE_DIR/bin/ip-full"
 
 	i=1
 	while [ "$i" -le 40 ]; do
@@ -484,6 +493,70 @@ assert_local_pin_shape 3
 run_status MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1
 assert_rc 0
 assert_contains '"local_icmp":{"enabled":true,"present":true,"rule_count":3,"expected_rule_count":3,"mark":"0x3f00","routing_rule_count":3,"expected_routing_rule_count":3,"routing_priority":1500,"profile":"managed"}' "$CASE_DIR/stdout"
+
+new_case shadowed_ip_renewal
+mv "$CASE_DIR/bin/ip" "$CASE_DIR/bin/ip-full"
+cat >"$CASE_DIR/bin/ip" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$MOCK_STATE/busybox.calls"
+[ "$*" = '-6 rule show' ] || exit 1
+echo '1500: from all lookup 1'
+EOF
+chmod 755 "$CASE_DIR/bin/ip"
+run_apply MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1
+assert_rc 0
+sed 's/2001:db8:1:100:/2001:db8:1:200:/g' "$CASE_DIR/state/live.rules" >"$CASE_DIR/state/stale"
+mv "$CASE_DIR/state/stale" "$CASE_DIR/state/live.rules"
+run_status MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1
+assert_rc 0
+assert_contains '"profile":"managed-stale"' "$CASE_DIR/stdout"
+assert_contains '"routing_rule_count":3' "$CASE_DIR/stdout"
+run_apply MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1 MOCK_IP_DEL_FAIL=1 MOCK_IP_ADD_FAIL=1
+assert_rc 0
+assert_local_pin_shape 3
+run_status MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1
+assert_rc 0
+assert_not_contains 'managed-stale' "$CASE_DIR/stdout"
+assert_contains '"routing_priority":1500,"profile":"managed"' "$CASE_DIR/stdout"
+run_cleanup_policy
+assert_rc 0
+assert_no_policy_rules
+[ ! -e "$CASE_DIR/state/busybox.calls" ] || fail 'used shadowed ip'
+
+new_case busybox_only
+printf '%s\n' '#!/bin/sh' 'echo BusyBox' >"$CASE_DIR/bin/ip"
+run_status MOCK_PIN_LOCAL_ICMP=1
+assert_rc 0
+assert_contains '"error":"ip-full-required"' "$CASE_DIR/stdout"
+run_apply MOCK_PIN_LOCAL_ICMP=1
+assert_rc 1
+run_cleanup_policy
+assert_rc 1
+assert_no_nft_calls
+
+new_case unreadable_rules
+run_status MOCK_PIN_LOCAL_ICMP=1 MOCK_RULE_DUMP_EMPTY=1
+assert_rc 0
+assert_contains '"error":"policy-read-failed"' "$CASE_DIR/stdout"
+run_apply MOCK_PIN_LOCAL_ICMP=1 MOCK_RULE_DUMP_FAIL=1
+assert_rc 1
+run_cleanup_policy MOCK_RULE_DUMP_FAIL=1
+assert_rc 1
+assert_no_nft_calls
+
+new_case unconfirmed_rule_add
+run_apply MOCK_PIN_LOCAL_ICMP=1 MOCK_IP_ADD_NOOP=1
+assert_rc 1
+[ ! -e "$CASE_DIR/state/apply.batch" ] || fail 'unverified RPDB accepted'
+
+new_case shadowed_conflict
+run_apply MOCK_WAN_COUNT=2 MOCK_PIN_LOCAL_ICMP=1
+assert_rc 0
+printf '%s\n' '1500: from all oif test-uplink-1 lookup 99 proto 99' >>"$CASE_DIR/state/policy.rules"
+cp "$CASE_DIR/state/policy.rules" "$CASE_DIR/state/before"
+run_apply MOCK_WAN_COUNT=2 MOCK_PIN_LOCAL_ICMP=1
+assert_rc 1
+cmp -s "$CASE_DIR/state/before" "$CASE_DIR/state/policy.rules" || fail 'changed conflicting rules'
 
 new_case local_icmp_policy_missing
 run_apply MOCK_WAN_COUNT=2 MOCK_PIN_LOCAL_ICMP=1
@@ -935,7 +1008,7 @@ new_case nft_apply_failure_restores_policy
 run_apply MOCK_WAN_COUNT=2 MOCK_PIN_LOCAL_ICMP=1
 assert_rc 0
 cp "$CASE_DIR/state/policy.rules" "$CASE_DIR/state/policy.before"
-run_apply MOCK_WAN_COUNT=2 MOCK_PIN_LOCAL_ICMP=1 MOCK_APPLY_FAIL=1
+run_apply MOCK_WAN_COUNT=3 MOCK_PIN_LOCAL_ICMP=1 MOCK_APPLY_FAIL=1
 assert_rc 1
 assert_contains 'could not replace nft rules' "$CASE_DIR/stderr"
 cmp -s "$CASE_DIR/state/policy.before" "$CASE_DIR/state/policy.rules" ||
@@ -993,4 +1066,4 @@ assert_rc 1
 assert_contains 'uci is not installed' "$CASE_DIR/stderr"
 assert_no_nft_calls
 
-printf '%s\n' 'test-nft-nat6: PASS (63 cases)'
+printf '%s\n' 'test-nft-nat6: PASS (68 cases)'
